@@ -151,8 +151,6 @@ activemq-data/
 .venv
 venv/
 ENV/
-# The official wrapper lives in env/ (case-insensitive Git on Windows).
-!/env/
 env.bak/
 venv.bak/
 
@@ -221,6 +219,10 @@ __marimo__/
 
 # ViZDoom runtime config written to the working directory
 _vizdoom.ini
+
+# Training artifacts are regenerated; keep only selected inference weights and evidence.
+runs/
+recordings/
 
 # Local validator / scorer artifacts
 *.lmp

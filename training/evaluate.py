@@ -1,144 +1,115 @@
-"""Compare policies on disjoint maps, save the measured episodes, and export the best."""
+"""Fixed-split local proxy evaluation and explicit validation-only checkpoint selection."""
+from __future__ import annotations
 import argparse
 import hashlib
-import io
 import json
-import time
 from pathlib import Path
-
+import time
 import numpy as np
 import torch
+from doom_env import CONTRACT_VERSION, make_env
+from submission.model import SpatialPolicy, action_groups, buttons
+from submission.preprocessing import tensor_batch
+from training.rewards import EpisodeMetrics
+from training.maps import load_verified_maps
 
-from doom_env.remote import AgentFailure, validate_action
-from submission.policy import Policy, buttons, pack
-from training.game import Episode, maps, REPO
-from training.storage import project_root, snapshot
-from training.train import save
-from training.visible import enable_windows
+
+def decision_mode(checkpoint, override=None):
+    return bool(checkpoint.get("deterministic", False)) if override is None else bool(override)
 
 
 @torch.inference_mode()
-def evaluate(path, split, seeds, ticks, delay):
-    policy = None
-    checkpoint = {}
-    if path is not None:
-        contents = Path(path).read_bytes()
-        record = torch.load(io.BytesIO(contents), map_location="cpu", weights_only=True)
-        checkpoint = dict(sha256=hashlib.sha256(contents).hexdigest(), memory=record["memory"],
-                          update=record.get("updates"), gradients=record.get("gradients"))
-        policy = Policy(record["memory"]).eval()
-        policy.load_state_dict(record["weights"])
-    report, latencies = [], []
-    for layout in maps(split):
-        game = Episode(layout, ticks)
-        try:
-            no_action = np.zeros(game.env.action_space.shape, dtype=np.int8)
-            for seed in seeds:
-                torch.manual_seed(seed)
-                game.env.action_space.seed(seed)
-                obs = game.reset(seed)
-                previous = np.zeros(9, np.int8)
-                state = policy.initial(1, "cpu") if policy is not None else None
-                invalid_actions = 0
+def evaluate(checkpoint_path, maps, seeds=(0,), ticks=2100, deterministic=None, device="cpu", record_dir=None, reset_memory=False, policy_seed=None):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if checkpoint["contract_version"] != CONTRACT_VERSION or checkpoint["trained_steps"] <= 0:
+        raise ValueError("Not a trained checkpoint for this contract")
+    deterministic = decision_mode(checkpoint, deterministic)
+    model = SpatialPolicy(**checkpoint["model_config"]).to(device).eval()
+    model.load_state_dict(checkpoint["model"])
+    episodes, latencies = [], []
+    for spec in maps:
+        for seed in seeds:
+            env = make_env(spec["path"], episode_ticks=ticks, render_buffers=record_dir is not None)
+            try:
+                options = None
+                if record_dir:
+                    folder = Path(record_dir); folder.mkdir(parents=True, exist_ok=True)
+                    options = {"record_path": str(folder / f'{spec["stage"]}_{Path(spec["path"]).stem}_{seed}.lmp')}
+                obs, _ = env.reset(seed=seed, options=options)
+                metrics = EpisodeMetrics(); metrics.reset(env.privileged_state())
+                hidden = model.initial_state(1, device)
+                prev = torch.zeros(1, 9, device=device); starts = torch.ones(1, device=device)
+                generator = torch.Generator(device=device).manual_seed(seed if policy_seed is None else policy_seed)
+                count = 0
                 while True:
-                    if invalid_actions:
-                        action = no_action
-                    else:
-                        start = time.perf_counter()
-                        if policy is None:
-                            action = game.env.action_space.sample()
-                        else:
-                            frame = torch.from_numpy(pack(obs, previous))[None]
-                            output, state = policy.advance(policy.encode(frame), state)
-                            choice, _, _, _ = policy.decision(output)
-                            action = buttons(choice[0].numpy())
-                        latencies.append((time.perf_counter() - start) * 1000)
-                        try:
-                            action = validate_action(action, game.env.action_space)
-                        except AgentFailure:
-                            # The official evaluator holds no buttons for the rest of an invalid rollout.
-                            invalid_actions += 1
-                            action = no_action
-                    previous = action
-                    obs, _, term, trunc = game.step(action)
-                    if delay:
-                        time.sleep(delay)
-                    if term or trunc:
-                        break
-                report.append(dict(seed=seed, invalid_actions=invalid_actions, **game.metrics()))
-        finally:
-            game.close()
-    # Explicit local proxy: a full exit dominates; all coefficients are local choices.
-    scores = [100*r["exit"] + 8*r["keys"] + 4*r["locked_sectors_raised"] +
-              2*r["door_sectors_raised"] + .2*min(r["cells_96"], 100) + r["kills"] +
-              .02*r["health"] - .02*r["damage"] for r in report]
-    metric_names = ("wrapper_return", "steps", "kills", "health", "damage", "cells_96",
-                    "door_sectors_raised", "locked_sectors_raised", "keys")
-    means = {name: float(np.mean([row[name] for row in report])) for name in metric_names}
-    return dict(checkpoint=str(path) if path else "uniform-random", checkpoint_metadata=checkpoint,
-                split=split, seeds=list(seeds), ticks=ticks, episodes=report,
-                proxy=float(np.mean(scores)), invalid_actions=sum(row["invalid_actions"] for row in report),
-                totals=dict(kills=sum(row["kills"] for row in report), keys=sum(row["keys"] for row in report),
-                            doors=sum(row["door_sectors_raised"] for row in report),
-                            locked_doors=sum(row["locked_sectors_raised"] for row in report)),
-                survival_rate=float(np.mean([row["alive"] for row in report])),
-                exit_rate=float(np.mean([row["exit"] for row in report])),
-                mean_per_episode=means,
-                latency_ms=dict(mean=float(np.mean(latencies)), p95=float(np.percentile(latencies, 95)),
-                                p99=float(np.percentile(latencies, 99))))
+                    t = time.perf_counter()
+                    if reset_memory:
+                        hidden.zero_()
+                    logits, _, hidden = model(tensor_batch([obs], device), hidden, prev, starts)
+                    groups = action_groups(logits, deterministic=deterministic, generator=generator)
+                    action = buttons(groups)[0].cpu().numpy()
+                    if device == "cuda": torch.cuda.synchronize()
+                    latencies.append((time.perf_counter()-t)*1000)
+                    if not env.action_space.contains(action): raise ValueError("Invalid neural action")
+                    obs, _, terminated, truncated, _ = env.step(action)
+                    metrics.step(env.privileged_state())
+                    prev = torch.as_tensor(action[None], device=device).float(); starts.zero_()
+                    count += 1
+                    if terminated or truncated: break
+                episodes.append(dict(map=spec["path"], stage=spec["stage"], seed=seed,
+                                     decisions=count, **metrics.summary()))
+            finally:
+                env.close()
+    mean = {k: float(np.mean([e[k] for e in episodes])) for k in
+            ("proxy_score", "exit", "survived", "kills", "keys", "doors", "locks", "unique_cells", "damage")}
+    return dict(checkpoint=str(checkpoint_path), sha256=hashlib.sha256(Path(checkpoint_path).read_bytes()).hexdigest(),
+                trained_steps=checkpoint["trained_steps"], model_config=checkpoint["model_config"],
+                deterministic=deterministic, ticks=ticks, seeds=list(seeds), episodes=episodes,
+                mean=mean, latency_ms=dict(mean=float(np.mean(latencies)), peak=float(max(latencies)),
+                                         p95=float(np.percentile(latencies,95))))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--split",
-        choices=["dev", "dev-wide", "diagnostic", "final-holdout", "holdout"],
-        default="dev",
-        help="Reserve final-holdout for the frozen selection. holdout is the historical diagnostic alias.",
-    )
-    parser.add_argument("--checkpoint", type=Path, action="append", default=[])
-    parser.add_argument("--random", action="store_true")
-    parser.add_argument("--promote", action="store_true", help="Export the best development checkpoint.")
-    parser.add_argument("--seeds", nargs="+", type=int, default=[1001, 1002])
-    parser.add_argument("--ticks", type=int, default=2100)
-    parser.add_argument("--headless", action="store_true", help="Run the official wrapper without game windows.")
-    parser.add_argument("--demo", action="store_true", help="Pace visible games at 35 engine tics/s.")
-    args = parser.parse_args()
-    if args.promote and (not args.checkpoint or args.split != "dev"):
-        parser.error("Promotion requires a development comparison with a trained checkpoint.")
-    if args.headless and args.demo:
-        parser.error("Demo playback requires a game window.")
-    if args.ticks <= 0:
-        parser.error("Set a positive episode tick cap.")
-    if not args.checkpoint and not args.random:
-        args.checkpoint = [REPO / "submission/weights/policy.pt"]
-    if not args.headless:
-        enable_windows()
-    torch.set_num_threads(1)
-    paths = ([None] if args.random else []) + args.checkpoint
-    reports = []
-    out = project_root() / "evaluations"
-    out.mkdir(parents=True, exist_ok=True)
-    for path in paths:
-        snapshot()
-        report = evaluate(path, args.split, args.seeds, args.ticks, 4/35 if args.demo else 0.)
-        report["headless"] = args.headless
-        dest = out / f"{args.split}-{time.time_ns()}.json"
-        dest.write_text(json.dumps(report, indent=2))
-        print(dest, "proxy", report["proxy"], "latency_ms", report["latency_ms"], flush=True)
-        reports.append((path, report))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--checkpoint", action="append", required=True)
+    ap.add_argument("--split", choices=("validation", "test"), default="validation")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0])
+    ap.add_argument("--ticks", type=int, default=2100)
+    ap.add_argument("--per-stage", type=int, default=2)
+    ap.add_argument("--stages", nargs="+")
+    ap.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=None,
+                    help="default: preserve the checkpoint's saved decision mode")
+    ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    ap.add_argument("--out", default="benchmarks/validation.json")
+    ap.add_argument("--promote", action="store_true")
+    ap.add_argument("--record-dir")
+    args = ap.parse_args(); torch.set_num_threads(1)
+    if args.promote and args.split != "validation":
+        ap.error("Only validation maps may select the submitted checkpoint; test maps are reporting only")
+    manifest = load_verified_maps()
+    maps = []; counts = {}
+    for m in manifest:
+        if m["split"] != args.split or (args.stages and m["stage"] not in args.stages): continue
+        counts[m["stage"]] = counts.get(m["stage"], 0) + 1
+        if counts[m["stage"]] <= args.per_stage: maps.append(m)
+    if not maps: ap.error("No maps selected")
+    results = []
+    for checkpoint in args.checkpoint:
+        result = evaluate(checkpoint, maps, args.seeds, args.ticks, args.deterministic, args.device, args.record_dir)
+        results.append(result)
+        print(json.dumps({k:v for k,v in result.items() if k != "episodes"}), flush=True)
+    best = max(results, key=lambda r:(r["mean"]["proxy_score"], r["mean"]["exit"]))
+    report = dict(kind="LOCAL PROXY; not official scoring", split=args.split, results=results,
+                  selected=best["checkpoint"] if args.promote else None)
     if args.promote:
-        eligible = [(path, report) for path, report in reports if path is not None and not report["invalid_actions"]]
-        if not eligible:
-            parser.exit(1, "No candidate completed the development suite with valid actions.\n")
-        best, report = max(eligible, key=lambda r: r[1]["proxy"])
-        contents = best.read_bytes()
-        if hashlib.sha256(contents).hexdigest() != report["checkpoint_metadata"]["sha256"]:
-            parser.exit(1, "The selected checkpoint rotated during evaluation. Rerun with a fixed copy.\n")
-        selected = torch.load(io.BytesIO(contents), map_location="cpu", weights_only=True)
-        save(REPO / "submission/weights/policy.pt", dict(memory=selected["memory"], weights=selected["weights"]))
-        print("Exported", best, "development proxy", report["proxy"])
+        full = torch.load(best["checkpoint"], map_location="cpu", weights_only=True)
+        inference = {k:full[k] for k in ("model", "model_config", "contract_version", "trained_steps", "updates", "provenance")}
+        inference.update(deterministic=best["deterministic"], selection=best["mean"], selection_split="validation")
+        path = Path("submission/weights/best_model.pt"); path.parent.mkdir(exist_ok=True)
+        torch.save(inference, path)
+        report["promoted_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    out = Path(args.out); out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()

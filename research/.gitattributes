@@ -1,3 +1,0 @@
-# Preserve archive bytes across platforms. Small NPZs are numerical evidence.
-* -text
-*.npz -filter -diff -merge -text

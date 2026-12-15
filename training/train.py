@@ -1,236 +1,232 @@
-"""Train PPO on the official ViZDoom environment."""
+"""Real ViZDoom rollout collection, custom recurrent PPO, checkpoint and resume CLI."""
+from __future__ import annotations
 import argparse
 import json
-import math
-import os
-import re
-import time
-from collections import deque
 from pathlib import Path
+import random
+import time
+import numpy as np
+import torch
+from doom_env import CONTRACT_VERSION, make_env
+from submission.model import SpatialPolicy, buttons, policy_stats
+from submission.preprocessing import tensor_batch
+from training.generate_maps import STAGES
+from training.maps import load_verified_maps
+from training.ppo import update
+from training.rewards import EpisodeMetrics, ProgressReward
 
-from training.storage import internal_limit, project_root, snapshot
+
+def curriculum_progress(steps, target, elapsed, seconds, clock="steps"):
+    value = elapsed / seconds if clock == "time" else steps / target
+    return max(0., min(1., value))
 
 
-def save(path, payload):
-    import torch
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    torch.save(payload, temp)
-    os.replace(temp, path)
+def model_cuda_rng(model):
+    # A CPU training run must not initialize CUDA just to serialize its checkpoint.
+    return torch.cuda.get_rng_state_all() if next(model.parameters()).is_cuda else []
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--updates", type=int, default=64)
-    parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--horizon", type=int, default=128)
-    parser.add_argument("--ticks", type=int, default=1050)
-    parser.add_argument("--memory", choices=("stack", "gru"), default="stack")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--seed", type=int, default=17)
-    initialization = parser.add_mutually_exclusive_group()
-    initialization.add_argument("--resume", type=Path, help="Restore policy and optimizer state.")
-    initialization.add_argument("--initialize", type=Path, help="Start from saved policy weights with a fresh optimizer.")
-    parser.add_argument("--learning-rate", type=float, help="Override the optimizer learning rate.")
-    parser.add_argument("--run-name", help="Name for logs and checkpoints, independent of the random seed.")
-    parser.add_argument("--reward-profile", choices=("control", "survival", "progression", "combat"), default="control")
-    parser.add_argument("--headless", action="store_true", help="Run without game windows.")
-    parser.add_argument("--parallel", action="store_true", help="Run headless simulation in spawned workers.")
-    parser.add_argument("--no-render-buffers", action="store_true", help="Skip unused RGB and depth buffers.")
-    parser.add_argument(
-        "--curriculum", nargs="?", choices=("expanded", "progression", "mixed", "varied"), const="expanded",
-        help="Add practice maps, key-and-lock progression, or the mixed arena and resource lessons.",
-    )
-    parser.add_argument("--checkpoint-seconds", type=float, help="Rotate checkpoints at this elapsed interval.")
-    parser.add_argument("--max-seconds", type=float, help="Save and exit at the first update after this time limit.")
-    parser.add_argument("--stop-file", type=Path, help="Save and exit after the next PPO update if this file appears.")
-    parser.add_argument("--storage-stop-bytes", type=int,
-                        help="Save and exit at this soft limit on internal disk usage increase.")
-    args = parser.parse_args()
-    if min(args.workers, args.horizon, args.updates, args.ticks) <= 0 or args.horizon % 16:
-        parser.error("Use positive values and a horizon divisible by 16.")
-    for option, duration in (
-        ("--checkpoint-seconds", args.checkpoint_seconds),
-        ("--max-seconds", args.max_seconds),
-        ("--learning-rate", args.learning_rate),
-    ):
-        if duration is not None and (not math.isfinite(duration) or duration <= 0):
-            parser.error(f"{option} must be a positive finite number.")
-    if args.parallel and not args.headless:
-        parser.error("--parallel requires --headless.")
-    if args.stop_file is not None and args.stop_file.exists():
-        parser.error("Choose a stop file that does not already exist.")
-    if args.run_name and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.run_name):
-        parser.error("Use only letters, digits, hyphens and underscores in --run-name.")
-    soft_limit = args.storage_stop_bytes
-    if soft_limit is not None and not 0 < soft_limit < internal_limit():
-        parser.error("--storage-stop-bytes must be below the configured internal drive limit.")
-    if soft_limit is not None and snapshot()["internal_delta_bytes"] >= soft_limit:
-        parser.error("Internal drive usage is already above the configured soft stop limit.")
+def save_checkpoint(path, model, optimizer, steps, updates, args, rng):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(model=model.state_dict(), model_config=model.config,
+                   contract_version=CONTRACT_VERSION, trained_steps=steps, updates=updates,
+                   optimizer=optimizer.state_dict(), torch_rng=torch.get_rng_state(),
+                   cuda_rng=model_cuda_rng(model),
+                   map_rng=rng.getstate(), args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                   deterministic=False,
+                   provenance="PPO optimizer updates from official doom_env rollouts")
+    temporary = path.with_suffix(".tmp")
+    torch.save(payload, temporary); temporary.replace(path)
 
-    import numpy as np
-    import torch
 
-    from doom_env.spaces import BUTTONS
-    from submission.policy import Policy, buttons, pack
-    from training.game import SerialEpisodes, maps
-    from training.ppo import advantages, optimize
-
-    backend = SerialEpisodes
-    if args.parallel:
-        from training.parallel import ParallelEpisodes
-
-        backend = ParallelEpisodes
-    if not args.headless:
-        from training.visible import enable_windows
-
-        enable_windows()
-    torch.manual_seed(args.seed)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", help="JSON defaults; explicit CLI flags override config")
+    ap.add_argument("--steps", type=int, default=200000)
+    ap.add_argument("--seconds", type=float, default=600)
+    ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    ap.add_argument("--envs", type=int, default=2)
+    ap.add_argument("--parallel", action="store_true", help="spawn independent engine workers; benchmark RAM first")
+    ap.add_argument("--rollout", type=int, default=128)
+    ap.add_argument("--sequence", type=int, default=32)
+    ap.add_argument("--sequences-per-batch", type=int, default=4)
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--entropy", type=float, default=.01)
+    ap.add_argument("--gamma", type=float, default=.99, help="discount per agent decision")
+    ap.add_argument("--ticks", type=int, default=700)
+    ap.add_argument("--stage", choices=("auto", *STAGES, "mixed"), default="auto")
+    ap.add_argument("--curriculum-clock", choices=("steps", "time"), default="steps")
+    ap.add_argument("--cooldown-ms", type=float, default=0,
+                    help="optional idle interval after each update; not a temperature limit")
+    ap.add_argument("--gpu-memory-fraction", type=float, default=.45)
+    ap.add_argument("--model", choices=("mlp", "gru"), default="gru")
+    ap.add_argument("--entity-mode", choices=("pool", "none", "attention"), default="pool")
+    ap.add_argument("--map-root", default="training/maps")
+    ap.add_argument("--out", default="runs/gru")
+    ap.add_argument("--resume")
+    ap.add_argument("--reward", choices=("legacy", "progress"), default="legacy")
+    ap.add_argument("--checkpoint-every", type=int, default=0,
+                    help="decision interval for preserving milestone copies")
+    ap.add_argument("--min-available-mib", type=int, default=0,
+                    help="stop safely at an update boundary below this system memory floor")
+    ap.add_argument("--stop-file", type=Path, help="stop after the current update when this file exists")
+    preliminary, _ = ap.parse_known_args(argv)
+    if preliminary.config:
+        defaults = json.loads(Path(preliminary.config).read_text())
+        unknown = set(defaults) - {a.dest for a in ap._actions}
+        if unknown: ap.error(f"Unknown config settings: {sorted(unknown)}")
+        ap.set_defaults(**defaults)
+    args = ap.parse_args(argv)
+    if min(args.steps, args.seconds, args.envs, args.rollout, args.sequence, args.epochs, args.sequences_per_batch) <= 0:
+        ap.error("budgets, batch sizes and worker counts must be positive")
+    if args.cooldown_ms < 0 or not 0 < args.gpu_memory_fraction <= 1:
+        ap.error("cooldown must be nonnegative and GPU memory fraction must be in (0,1]")
+    if not 0 < args.gamma <= 1:
+        ap.error("--gamma must be in (0,1]")
+    if min(args.checkpoint_every, args.min_available_mib) < 0:
+        ap.error("checkpoint interval and memory floor must be nonnegative")
+    if args.min_available_mib:
+        import psutil
     torch.set_num_threads(1)
-    dev = torch.device(args.device)
-    rng = np.random.default_rng(args.seed)
-    split = "curriculum" if args.curriculum == "expanded" else args.curriculum or "train"
-    pool = maps(split)
-    policy = Policy(args.memory).to(dev)
-    optimizer = torch.optim.Adam(policy.parameters(), lr=args.learning_rate or 3e-4, eps=1e-5)
-    counter = gradients = 0
-    source = args.resume or args.initialize
-    if source:
-        saved = torch.load(source, map_location=dev, weights_only=True)
-        if saved["memory"] != args.memory:
-            parser.error("Choose the memory architecture of the saved checkpoint.")
-        policy.load_state_dict(saved["weights"])
-        if args.resume:
-            if "optimizer" not in saved:
-                parser.error("--resume requires optimizer state. Use --initialize for policy weights.")
-            optimizer.load_state_dict(saved["optimizer"])
-            if args.learning_rate is not None:
-                for group in optimizer.param_groups:
-                    group["lr"] = args.learning_rate
-        counter, gradients = saved.get("updates", 0), saved.get("gradients", 0)
-        rng = np.random.default_rng(args.seed + counter)
-        torch.manual_seed(args.seed + counter)
-    root = project_root()
-    run_name = args.run_name or f"{args.memory}-{args.seed}"
-    checkpoint = root / "checkpoints" / run_name
-    logdir = root / "logs"
-    if args.initialize and (checkpoint.exists() or (logdir / f"{run_name}.jsonl").exists()):
-        parser.error("Choose a new --run-name when initializing a separate run from weights.")
-    logdir.mkdir(parents=True, exist_ok=True)
-    snapshot()
-    started = time.monotonic()
-    checkpointed = started
-    rotation = 0
-    layouts = [pool[i % len(pool)] for i in range(args.workers)]
-    seeds = [int(rng.integers(2**30)) for _ in layouts]
-    with backend(layouts, args.ticks, seeds, render_buffers=not args.no_render_buffers,
-                 reward_profile=args.reward_profile) as games:
-        obs = games.observations
-        previous = np.zeros((args.workers, 9), np.int8)
-        h = policy.initial(args.workers, dev)
-        starts = torch.ones(args.workers, device=dev)
-        stack_context = deque(maxlen=3)
-        episodes = []
-        for update in range(counter + 1, counter + args.updates + 1):
-            rows = []
-            rollout_started = time.monotonic()
-            with torch.no_grad():
-                for _ in range(args.horizon):
-                    x = torch.as_tensor(np.stack([pack(o, p) for o, p in zip(obs, previous)]), device=dev)
-                    output, h_next = policy.advance(policy.encode(x), h)
-                    a, logp, _, value = policy.decision(output)
-                    press = buttons(a.cpu().numpy())
-                    obs, reward, term, trunc, completed = map(list, zip(*games.step(press)))
-                    boundary = np.logical_or(term, trunc)
-                    done = torch.as_tensor(boundary.astype(np.float32), device=dev)
-                    ongoing = 1 - done
-                    rows.append((x, h, starts, a, logp, value, torch.tensor(reward, device=dev), done))
-                    if args.memory == "stack":
-                        stack_context.append((x, ongoing))
-                    previous = press.copy()
-                    pending_resets = {}
-                    for i in np.flatnonzero(boundary):
-                        episodes.append(completed[i])
-                        layout = pool[int(rng.integers(len(pool)))]
-                        pending_resets[int(i)] = (layout, int(rng.integers(2**30)))
-                        previous[i] = 0
-                    if pending_resets:
-                        for i, observation in games.reset(pending_resets).items():
-                            obs[i] = observation
-                    h, starts = h_next * ongoing[:, None], done
-                end_x = torch.as_tensor(
-                    np.stack([pack(o, p) for o, p in zip(obs, previous)]), device=dev
-                )
-                end_output, _ = policy.advance(policy.encode(end_x), h)
-                final_value = policy.critic(end_output).squeeze(-1)
-            x, states, resets, actions, old_logp, values, rewards, done = map(torch.stack, zip(*rows))
-            # A capped game has ended. Its wrapper observation is the pre-action frame.
-            # At rollout boundaries within a game, the actual successor is available.
-            following = torch.cat((values[1:], final_value[None])) * (1 - done)
-            adv = advantages(rewards, values, following, done)
-            optimize_started = time.monotonic()
-            n, loss, ppo = optimize(
-                policy, optimizer, (x, states, resets, actions, old_logp, values + adv, adv), diagnostics=True
-            )
-            optimize_seconds = time.monotonic() - optimize_started
-            if stack_context:
-                # Rebuild the three carried feature frames with the updated encoder.
-                with torch.no_grad():
-                    frames, ongoing = zip(*stack_context)
-                    encoded = policy.encode(torch.cat(frames)).reshape(len(frames), args.workers, -1)
-                    valid = torch.stack(ongoing).flip(0).cumprod(0).flip(0)
-                    h = (encoded * valid[..., None]).transpose(0, 1).reshape(args.workers, -1)
-            gradients += n
-            payload = dict(memory=args.memory, weights=policy.state_dict(), updates=update, gradients=gradients)
-            now = time.monotonic()
-            time_limit = args.max_seconds is not None and now - started >= args.max_seconds
-            stop_requested = args.stop_file is not None and args.stop_file.exists()
-            storage = snapshot()
-            storage_limit = soft_limit is not None and storage["internal_delta_bytes"] >= soft_limit
-            stopping = time_limit or stop_requested or storage_limit
-            interval_elapsed = (
-                now - checkpointed >= args.checkpoint_seconds if args.checkpoint_seconds else update % 8 == 0
-            )
-            checkpoint_write_seconds = 0.
-            if update == counter + 1 or interval_elapsed or update == counter + args.updates or stopping:
-                save(checkpoint / "resume.pt", dict(**payload, optimizer=optimizer.state_dict()))
-                # Keep the first fallback and four recent candidate slots.
-                slot_number = rotation if args.checkpoint_seconds else update // 8
-                slot = "first" if update == 1 else f"slot-{slot_number % 4}"
-                save(checkpoint / f"policy-{slot}.pt", payload)
-                if slot != "first":
-                    rotation += 1
-                checkpointed = now
-                checkpoint_write_seconds = time.monotonic() - now
-            transitions = (update - counter) * args.workers * args.horizon
-            elapsed = time.monotonic() - started
-            stats = dict(update=update, gradients=gradients, memory=args.memory, seed=args.seed, loss=loss,
-                         transitions_this_run=transitions, elapsed_seconds=round(elapsed, 2),
-                         sps=round(transitions / elapsed, 2), rollout_mean_shaped_reward=float(rewards.mean()),
-                         backend="parallel" if args.parallel else "serial", workers=args.workers,
-                         horizon=args.horizon, ticks=args.ticks, split=split,
-                         reward_profile=args.reward_profile, source_checkpoint=str(source) if source else None,
-                         optimizer_restored=bool(args.resume), learning_rate=optimizer.param_groups[0]["lr"],
-                         rollout_seconds=round(optimize_started - rollout_started, 4),
-                         optimize_seconds=round(optimize_seconds, 4),
-                         checkpoint_write_seconds=round(checkpoint_write_seconds, 4), ppo=ppo,
-                         button_frequencies=dict(zip(
-                             BUTTONS, buttons(actions.cpu().numpy()).mean(axis=(0, 1)).tolist(), strict=True
-                         )),
-                         internal_delta_bytes=storage["internal_delta_bytes"],
-                         stopped_for_storage=storage_limit,
-                         render_buffers=not args.no_render_buffers, episodes=episodes)
-            episodes = []
-            with (logdir / f"{run_name}.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(stats) + "\n")
-            print({k:v for k,v in stats.items() if k != "episodes"}, flush=True)
-            if stopping:
-                if storage_limit:
-                    print("Saved and stopped at the internal drive's soft storage limit.", flush=True)
-                break
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but this PyTorch build has no available CUDA device")
+    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(args.gpu_memory_fraction)
+        torch.cuda.manual_seed_all(args.seed)
+    rng = random.Random(args.seed)
+    maps = load_verified_maps(args.map_root)
+    train_maps = [m for m in maps if m["split"] == "train"]
+    model = SpatialPolicy(recurrent=args.model == "gru", entity_mode=args.entity_mode).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-5)
+    steps = updates = 0
+    if args.resume:
+        saved = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if saved["model_config"] != model.config or saved["contract_version"] != CONTRACT_VERSION:
+            raise ValueError("Resume architecture / contract mismatch")
+        model.load_state_dict(saved["model"]); optimizer.load_state_dict(saved["optimizer"])
+        steps, updates = saved["trained_steps"], saved["updates"]
+        if args.steps <= steps:
+            raise ValueError(f"Resume --steps must exceed checkpoint lifetime steps ({steps})")
+        torch.set_rng_state(saved["torch_rng"]); rng.setstate(saved["map_rng"])
+        if device.type == "cuda" and saved.get("cuda_rng"):
+            torch.cuda.set_rng_state_all(saved["cuda_rng"])
+        # Resume starts fresh episodes: engine state and recurrent state are not serialized.
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    def new_env(progress):
+        stage_idx = min(4, int(progress * 5))
+        allowed = STAGES[:stage_idx+1] if args.stage == "auto" else STAGES if args.stage == "mixed" else (args.stage,)
+        spec = rng.choice([m for m in train_maps if m["stage"] in allowed])
+        if args.parallel:
+            from training.workers import WorkerEnv
+            env = WorkerEnv(spec["path"], args.ticks)
+        else:
+            env = make_env(spec["path"], episode_ticks=args.ticks, render_buffers=False)
+        try:
+            obs, _ = env.reset(seed=rng.randrange(2**30))
+        except BaseException:
+            env.close()
+            raise
+        metrics = ProgressReward() if args.reward == "progress" else EpisodeMetrics()
+        metrics.reset(env.privileged_state())
+        metrics.stage = spec["stage"]
+        return env, obs, metrics
+    envs, observations, trackers = [], [], []
+    started = time.perf_counter(); first_steps = steps
+    def progress():
+        return curriculum_progress(steps, args.steps, time.perf_counter()-started,
+                                   args.seconds, args.curriculum_clock)
+    stop_reason = None
+    initial_updates = updates
+    try:
+        for _ in range(args.envs):
+            env, obs, tracker = new_env(progress())
+            envs.append(env); observations.append(obs); trackers.append(tracker)
+        hidden = model.initial_state(args.envs, device)
+        previous_action = torch.zeros(args.envs, 9, device=device)
+        starts = torch.ones(args.envs, device=device)
+        with (out / "learning.jsonl").open("a", encoding="utf-8") as log:
+            while steps < args.steps and time.perf_counter() - started < args.seconds:
+                if args.stop_file and args.stop_file.exists():
+                    stop_reason = "stop-file"
+                    break
+                if args.min_available_mib and psutil.virtual_memory().available < args.min_available_mib * 2**20:
+                    stop_reason = "memory-floor"
+                    break
+                rollout_start = steps
+                data = {k: [] for k in ("hidden", "previous_action", "starts", "actions", "log_probs",
+                        "values", "rewards", "next_values", "terminated", "truncated")}
+                packed_seq, episodes = [], []
+                for _ in range(min(args.rollout, max(1, (args.steps-steps)//args.envs))):
+                    packed = tensor_batch(observations, device)
+                    data["hidden"].append(hidden.detach()); data["starts"].append(starts.clone())
+                    data["previous_action"].append(previous_action.clone())
+                    packed_seq.append(packed)
+                    with torch.no_grad():
+                        logits, values, next_hidden = model(packed, hidden, previous_action, starts)
+                        groups, log_probs, _ = policy_stats(logits)
+                        action = buttons(groups)
+                    following, rewards, terminated, truncated = [], [], [], []
+                    action_array = action.cpu().numpy()
+                    if args.parallel:
+                        for i, env in enumerate(envs): env.send("step",action_array[i])
+                    for i, env in enumerate(envs):
+                        obs, _, term, trunc, _ = (env.receive() if args.parallel else env.step(action_array[i]))
+                        following.append(obs)
+                        rewards.append(trackers[i].step(env.privileged_state()))
+                        terminated.append(term); truncated.append(trunc)
+                    with torch.no_grad():
+                        _, next_values, _ = model(tensor_batch(following, device), next_hidden,
+                            action.float(), torch.zeros(args.envs, device=device))
+                    for k, value in (("actions", groups), ("log_probs", log_probs), ("values", values),
+                        ("next_values", next_values), ("rewards", torch.tensor(rewards, device=device, dtype=torch.float32)),
+                        ("terminated", torch.tensor(terminated, device=device)),
+                        ("truncated", torch.tensor(truncated, device=device))):
+                        data[k].append(value.detach())
+                    steps += args.envs
+                    done = np.array(terminated) | np.array(truncated)
+                    for i in np.flatnonzero(done):
+                        episodes.append(dict(stage=trackers[i].stage, **trackers[i].summary())); envs[i].close()
+                        envs[i], following[i], trackers[i] = new_env(progress())
+                    observations = following
+                    hidden = next_hidden.detach()
+                    starts = torch.as_tensor(done, device=device, dtype=torch.float32)
+                    previous_action = action.float()
+                batch = {k: torch.stack(v) for k, v in data.items()}
+                batch["obs"] = {k: torch.stack([p[k] for p in packed_seq]) for k in packed_seq[0]}
+                optimizer.param_groups[0]["lr"] = args.lr * max(.1, 1 - steps / args.steps)
+                stats = update(model, optimizer, batch, epochs=args.epochs,
+                               sequence_length=args.sequence, sequences_per_batch=args.sequences_per_batch,
+                               entropy_coef=args.entropy, gamma=args.gamma)
+                updates += 1
+                elapsed = time.perf_counter()-started
+                row = dict(steps=steps, updates=updates, seconds=elapsed,
+                           decisions_per_second=(steps-first_steps)/elapsed, **stats, episodes=episodes)
+                log.write(json.dumps(row)+"\n"); log.flush()
+                save_checkpoint(out / "latest.pt", model, optimizer, steps, updates, args, rng)
+                if args.checkpoint_every and steps // args.checkpoint_every > rollout_start // args.checkpoint_every:
+                    save_checkpoint(out / f"step-{steps}.pt", model, optimizer, steps, updates, args, rng)
+                print(json.dumps({k:v for k,v in row.items() if k != "episodes"}), flush=True)
+                if args.cooldown_ms:
+                    time.sleep(args.cooldown_ms / 1000)
+    finally:
+        for env in envs: env.close()
+    if updates == initial_updates:
+        raise RuntimeError("No training update completed; no trained artifact was produced")
+    summary = dict(steps=steps, updates=updates, elapsed_seconds=time.perf_counter()-started,
+                   checkpoint=str(out/"latest.pt"), parameters=sum(p.numel() for p in model.parameters()),
+                   device=str(device), resumed_from=args.resume, invocation_steps=steps-first_steps,
+                   invocation_updates=updates-initial_updates,
+                   stop_reason=stop_reason or ("target" if steps >= args.steps else "wall-clock"),
+                   reward=args.reward,
+                   cooldown_ms=args.cooldown_ms, curriculum_clock=args.curriculum_clock,
+                   torch_version=torch.__version__,
+                   peak_torch_vram_reserved_bytes=torch.cuda.max_memory_reserved() if device.type=="cuda" else 0)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary))
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
